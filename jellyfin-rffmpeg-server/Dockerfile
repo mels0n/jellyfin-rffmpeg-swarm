@@ -78,8 +78,10 @@ RUN apt-get -y update --fix-missing && \
     sed -i 's;#datedlogfiles: false;datedlogfiles: true;' /tmp/rffmpeg/rffmpeg.yml && \
     sed -i 's;#datedlogdir: "/var/log/jellyfin/";datedlogdir: "/config/log";' /tmp/rffmpeg/rffmpeg.yml && \
     sed -i 's;#state: "/var/lib/rffmpeg";state: "/rffmpeg";' /tmp/rffmpeg/rffmpeg.yml && \
-    sed -i 's;#persist: "/run/shm";persist: "/run";' /tmp/rffmpeg/rffmpeg.yml && \
-    sed -i 's;#owner: jellyfin;owner: root;' /tmp/rffmpeg/rffmpeg.yml && \
+    # persist is where ssh keeps its control sockets, so it must be writable by transcodessh.
+    sed -i 's;#persist: "/run/shm";persist: "/run/rffmpeg";' /tmp/rffmpeg/rffmpeg.yml && \
+    # owner:group is what "rffmpeg init" chowns the state directory and database to.
+    sed -i 's;#owner: jellyfin;owner: transcodessh;' /tmp/rffmpeg/rffmpeg.yml && \
     sed -i 's;#group: sudo;group: users;' /tmp/rffmpeg/rffmpeg.yml && \
     sed -i 's;#user: jellyfin;user: transcodessh;' /tmp/rffmpeg/rffmpeg.yml && \
     sed -i 's;#args:;args:;' /tmp/rffmpeg/rffmpeg.yml && \
@@ -120,7 +122,7 @@ RUN chmod 755 /usr/local/bin/rffmpeg && \
 RUN \
     (getent group users || groupadd -g 100 users) && \
     useradd -u 7001 -g users -m transcodessh && \
-    usermod -a -G video,users,root transcodessh && \
+    usermod -a -G video,users transcodessh && \
     usermod -a -G users root && \
     mkdir -p /var/lib/nfs/rpc_pipefs /var/lib/nfs/v4recovery && \
     echo "rpc_pipefs  /var/lib/nfs/rpc_pipefs  rpc_pipefs  defaults  0  0" >> /etc/fstab && \
@@ -139,12 +141,14 @@ RUN \
 # Copies the container's operational scripts.
 # Worker discovery runs as a continuous daemon started by the entrypoint
 # (rffmpeg-discovery.sh); cron only handles the nightly rffmpeg state clear.
+# The setpriv flags below must stay in step with DROP_PRIVS in entrypoint.sh and
+# with the probe in rffmpeg-worker/healthcheck.sh.
 COPY --chown=root:root rffmpeg-discovery.sh /rffmpeg-discovery.sh
 COPY --chown=root:root entrypoint.sh /entrypoint.sh
 COPY --chown=root:root recording-post-proceessing.sh /recording-post-processing.sh
 COPY --chown=root:root recording-metadata.py /recording-metadata.py
 RUN chmod +x /rffmpeg-discovery.sh /entrypoint.sh /recording-post-processing.sh /recording-metadata.py && \
-    (crontab -l 2>/dev/null; echo "0 0 * * * /usr/local/bin/rffmpeg clear") | crontab -
+    (crontab -l 2>/dev/null; echo "0 0 * * * setpriv --reuid=transcodessh --regid=users --init-groups --no-new-privs --inh-caps=-all --bounding-set=-all env HOME=/home/transcodessh /usr/local/bin/rffmpeg clear") | crontab -
 
 # ==============================================================================
 # PHASE 4: Install Drivers (Moved to end to avoid autoremove)

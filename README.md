@@ -134,6 +134,54 @@ Once verified, you can access the Jellyfin UI at `http://<YOUR_SWARM_IP>:8096` a
 docker service scale jellyfin_transcode-worker=5
 ```
 
+## File Permissions and Security
+
+### Jellyfin runs as `transcodessh`, not root
+
+Images built from December 2026 onward run Jellyfin, rffmpeg and the worker discovery daemon as the `transcodessh` user (uid `7001`, primary group `users`, gid `100`) with no Linux capabilities and `no_new_privs` set. Only the container's entrypoint stays root, because the embedded NFS server needs `CAP_SYS_ADMIN`. See [ADR-0009](docs/adr/0009-run-jellyfin-unprivileged.md) for the reasoning.
+
+**This is a breaking change for volumes that were written by a root-owned Jellyfin.** These locations must be writable by uid 7001 or by group 100:
+
+| Mount | Used for |
+| --- | --- |
+| `/config` | Jellyfin's database, settings and logs (including the rffmpeg and post-processing logs) |
+| `/cache` | Jellyfin's cache and the shared `/cache/temp` scratch space |
+| `/transcodes` | Transcode output shared with the workers |
+| `/livetv` | Live TV recordings and the files the post-processor creates next to them |
+
+Fix an existing directory once, on the machine that owns it. Stop the stack first, change the ownership, then deploy the new image. Do not change ownership while the old root container is still running: it keeps creating root-owned files.
+
+```bash
+# Option 1: give the directory to the transcodessh user and the users group
+chown -R 7001:100 /path/to/dir
+
+# Option 2: keep the current owner and grant the users group write access
+chgrp -R 100 /path/to/dir && chmod -R g+rwX /path/to/dir
+```
+
+On an NFS volume that squashes ownership, make the export map to a user or group with write access instead. The `/media` mount can stay read-only.
+
+If a directory is not writable the entrypoint logs a warning that names the path and does not stop. A root-owned `rffmpeg` log from today in `/config/log` is the usual culprit when every transcode fails: rffmpeg opens it at startup, so fix its ownership too.
+
+For manual commands inside the server container, use `docker exec -u 7001:100 <container> ...`. `ffmpeg` and `ffprobe` there are `rffmpeg`, and running them as root creates root-owned logs and state that the unprivileged service then cannot write. GPU access needs no host change: the entrypoint adds `transcodessh` to the group that owns `/dev/dri/renderD128` before it drops privileges.
+
+### Restricting the NFS exports
+
+The embedded NFS server exports whatever the `NFS_EXPORT_*` variables list. The example stack file uses a wide-open `no_root_squash` export so that it works on any network. While exports use `no_root_squash`, any NFS client, including a compromised container on the overlay network, can act as root on the exported data. For a real deployment scope each export to the subnet of your overlay network and use `root_squash` (the NFS default), without `insecure`:
+
+```yaml
+- NFS_EXPORT_0=/transcodes 192.0.2.0/24(rw,sync,no_subtree_check,root_squash,fsid=1)
+- NFS_EXPORT_1=/cache 192.0.2.0/24(rw,sync,no_subtree_check,root_squash,fsid=2)
+```
+
+`192.0.2.0/24` is a placeholder from the RFC 5737 documentation range, not a real network. Replace it with the subnet your overlay network actually uses (`docker network inspect <network>` shows it). `root_squash` is safe because everything that writes to these exports, on the server and on the workers, now runs as uid 7001 rather than root. It is `root_squash`, not the subnet, that stops a client from acting as root: the subnet limits who can connect, but it does not exclude the server container itself, which is also a client of its own exports. Workers mount the exports with `nosuid,nodev`. Keep a unique `fsid` on every export.
+
+`NFS_VERSION` accepts `3` or `4.2` (the default). Unset, the server offers NFSv3 and NFSv4 up to 4.2, as before. `4` and `4.1` are not supported: the kernel server only enables versions and cannot cap a minor version, so they log a warning and serve 4.2. `NFS_VERSION=3` turns NFSv4 off entirely, so the workers mount over NFSv3. That keeps the NFSv4.1 session code, where kernel NFS server bugs have appeared, out of reach of the network. Check which version your workers use with `mount | grep /transcodes` inside a worker (`vers=`) before and after. `NFS_DISABLE_VERSION_3=1` does the opposite and serves NFSv4 only. The two cannot be combined.
+
+### SSH between server and worker
+
+The worker's `sshd` accepts public keys only, and only for `transcodessh`: passwords, keyboard-interactive logins and root logins are off, and TCP, agent, X11, stream-local and tunnel forwarding are disabled (`rffmpeg-worker/sshd_config.d/10-rffmpeg.conf`). Every key from the `rffmpeg_id_rsa_pub` secret is installed with the `restrict,pty` options, which disables forwarding and agent use for that key while still allowing the terminal that rffmpeg requests. Lines that already carry their own options are left as written.
+
 ## Development Environment
 
 The "development" environment runs a separate, isolated Jellyfin instance from the `:dev` image tags, built from the `dev` branch. Use it to try a change to this project before it reaches production, or to test a specific Jellyfin release: run the *Docker Build and Publish* workflow manually against the `dev` branch with the `version` input set (for example `12.2-rc1`). Production is unaffected - it only ever tracks the newest stable release.
