@@ -141,6 +141,7 @@ WORKDIR /
 
 COPY entrypoint.sh /entrypoint.sh
 COPY healthcheck.sh /healthcheck.sh
+COPY sshd_config.d/10-rffmpeg.conf /etc/ssh/sshd_config.d/10-rffmpeg.conf
 RUN chmod +x /entrypoint.sh /healthcheck.sh
 
 # Defaults; the stack file overrides interval/timeout/retries/start_period.

@@ -31,7 +31,16 @@ for m in /media /transcodes /cache; do
     fi
   else
     probe="$m/.healthprobe-$(hostname)"
-    if timeout 10 bash -c "echo x > '$probe' && rm -f '$probe'" 2>/dev/null; then
+    # Run as transcodessh: an NFS export with root_squash maps root to nobody,
+    # so a root probe would report a failure on a healthy mount. Keep the user
+    # and group in step with DROP_PRIVS in the server entrypoint and the cron
+    # line in the server Dockerfile. The flag set is deliberately lighter than
+    # theirs: this runs one fixed command, not a long-lived service.
+    # Remove any leftover probe as root first, so a stale root-owned file
+    # cannot make the unprivileged write fail.
+    timeout 5 rm -f "$probe" 2>/dev/null
+    if timeout 10 setpriv --reuid=transcodessh --regid=users --init-groups \
+            bash -c "echo x > '$probe' && rm -f '$probe'" 2>/dev/null; then
       echo "  escalation: write probe on $m succeeded (statfs-only failure)"
     else
       echo "  escalation: write probe on $m failed"

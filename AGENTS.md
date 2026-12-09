@@ -43,6 +43,9 @@ particular:
 - **0008**: the worker builds FROM the same `jellyfin/jellyfin` tag as the
   server. Do not move it to a slim base or a separately pinned
   `jellyfin-ffmpeg`.
+- **0009**: Jellyfin, rffmpeg and the discovery daemon run as `transcodessh`
+  (uid 7001), not root. Do not start anything long-running as root in the server
+  entrypoint, and do not widen the capabilities it drops.
 
 Any new non-obvious choice gets its own numbered ADR in the same directory.
 

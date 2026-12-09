@@ -32,8 +32,26 @@ bail() {
 # Set up SSH authorized_keys from Docker secret
 if [ -f /run/secrets/rffmpeg_id_rsa_pub ]; then
     log "INFO: Configuring authorized_keys for transcodessh user."
+    # Remove whatever is there first, as root, so a planted symlink or stale
+    # directory is never written through.
+    rm -rf /home/transcodessh/.ssh
     mkdir -p /home/transcodessh/.ssh
-    cp /run/secrets/rffmpeg_id_rsa_pub /home/transcodessh/.ssh/authorized_keys
+    # Every key is prefixed with "restrict,pty". "restrict" turns off port,
+    # agent and X11 forwarding and user rc files for that key. rffmpeg always
+    # runs ssh with -t, so "pty" has to be allowed again. A line that already
+    # carries its own options (first field is not a key type) is left alone,
+    # as are blank lines and comments. Leading whitespace is stripped first.
+    : > /home/transcodessh/.ssh/authorized_keys
+    cr=$(printf '\015')  # strip a CR left by Windows line endings in the key file
+    while IFS= read -r key_line || [ -n "$key_line" ]; do
+        key_line="${key_line%"$cr"}"
+        key_line="${key_line#"${key_line%%[![:space:]]*}"}"
+        case "$key_line" in
+            ''|'#'*|[[:space:]]*'#'*) echo "$key_line" ;;
+            ssh-*|ecdsa-sha2-*|sk-*) echo "restrict,pty $key_line" ;;
+            *) echo "$key_line" ;;
+        esac
+    done < /run/secrets/rffmpeg_id_rsa_pub >> /home/transcodessh/.ssh/authorized_keys
     chown -R transcodessh:users /home/transcodessh/.ssh
     chmod 700 /home/transcodessh/.ssh
     chmod 600 /home/transcodessh/.ssh/authorized_keys
@@ -73,8 +91,8 @@ fi
 
 # Create /etc/fstab dynamically to point to the correct NFS server.
 log "INFO: Creating /etc/fstab to mount from $NFS_SERVER_HOSTNAME"
-echo "$NFS_SERVER_HOSTNAME:/transcodes /transcodes nfs rw,nolock,actimeo=1 0 0" >> /etc/fstab
-echo "$NFS_SERVER_HOSTNAME:/cache /cache nfs rw,nolock,actimeo=1 0 0" >> /etc/fstab
+echo "$NFS_SERVER_HOSTNAME:/transcodes /transcodes nfs rw,nosuid,nodev,nolock,actimeo=1 0 0" >> /etc/fstab
+echo "$NFS_SERVER_HOSTNAME:/cache /cache nfs rw,nosuid,nodev,nolock,actimeo=1 0 0" >> /etc/fstab
 
 # Attempt to mount file systems from /etc/fstab
 if ! mount -a; then

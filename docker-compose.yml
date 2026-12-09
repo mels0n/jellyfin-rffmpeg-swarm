@@ -12,6 +12,8 @@ services:
       # - TZ=
       # Set NFS log level to DEBUG for verbose output. Default is INFO.
       - NFS_LOG_LEVEL=DEBUG
+      # Wide-open example exports. For a real deployment scope them to your overlay
+      # subnet and use root_squash: see "Restricting the NFS exports" in the README.
       - NFS_EXPORT_0=/transcodes *(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=1)
       - NFS_EXPORT_1=/cache *(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=2)
       # Worker discovery walks the slot hostnames (jellyfin-transcode-N,

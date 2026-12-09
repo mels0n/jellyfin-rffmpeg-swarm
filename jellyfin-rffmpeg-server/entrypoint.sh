@@ -213,6 +213,30 @@ init_state_logging() {
   fi
 }
 
+init_state_nfs_version() {
+  # NFS_VERSION supports two values: 4.2 (the default, with v3 alongside) and 3.
+  # 3 turns NFSv4 off entirely, which keeps the NFSv4.1+ session code out of
+  # reach of the network. rpc.nfsd only enables a version, it does not cap one,
+  # so 4 and 4.1 would behave exactly like 4.2; they are accepted with a
+  # warning and served as 4.2 rather than failing an existing deployment.
+  local requested="${!ENV_VAR_NFS_VERSION:-$DEFAULT_NFS_VERSION}"
+  case "$requested" in
+    3|4.2) ;;
+    4|4.1)
+      log_warning "$ENV_VAR_NFS_VERSION=$requested does not cap the NFS version; only 3 or 4.2 are supported. Serving 4.2."
+      requested='4.2'
+      ;;
+    *) bail "the only acceptable values for $ENV_VAR_NFS_VERSION are: 3, 4.2" ;;
+  esac
+  if [[ "$requested" = '3' ]] && ! is_nfs3_enabled; then
+    bail "$ENV_VAR_NFS_VERSION=3 cannot be combined with $ENV_VAR_NFS_DISABLE_VERSION_3"
+  fi
+  state[$STATE_NFS_VERSION]=$requested
+  if is_logging_debug; then
+    log "will serve NFS version $requested"
+  fi
+}
+
 init_state_nfsd_thread_count() {
   local count
   if [[ -n "${!ENV_VAR_NFS_SERVER_THREAD_COUNT}" ]]; then
@@ -426,6 +450,7 @@ boot_main_nfsd() {
 init() {
   log_header 'setting up nfs services...'
   init_state_logging
+  init_state_nfs_version
   init_state_nfsd_thread_count
   init_exports
   init_runtime_assertions
@@ -478,62 +503,135 @@ if [ -e "/dev/dri/renderD128" ]; then
     usermod -a -G "$renderD128_gid" transcodessh
 fi
 
+# Privilege drop. This entrypoint stays root because the in-container NFS server
+# needs CAP_SYS_ADMIN, but nothing else does. Jellyfin, rffmpeg and the worker
+# discovery daemon run as transcodessh (uid 7001, group users gid 100) with no
+# capabilities and no_new_privs, so a bug in Jellyfin or in a media library
+# parser cannot become root or reach the NFS server's privileges.
+# --init-groups reads /etc/group when setpriv runs, so every usermod above
+# (render group) has to happen before the first use of this array.
+# Keep in step with the cron line in the server Dockerfile and with
+# rffmpeg-worker/healthcheck.sh, which use the same user and group.
+DROP_PRIVS=(setpriv --reuid=transcodessh --regid=users --init-groups --no-new-privs
+            --inh-caps=-all --bounding-set=-all)
+
 # Set umask to ensure new files are group-writable, which is crucial for rffmpeg workers.
 # This can be overridden by setting the UMASK environment variable.
 umask "${UMASK:-002}" 
 
+# Trust boundary: root only touches container-local paths whose parents root
+# owns, and only while nothing unprivileged is running yet (the next block).
+# Anything under /config, /cache, /transcodes, /livetv or /rffmpeg/* can be
+# rewritten by uid 7001 or by a worker over NFS, so root never follows a path
+# there; those steps run through DROP_PRIVS.
+
 # rffmpeg setup ------
+# Runtime directory for the unprivileged user: discovery state and the ssh
+# control sockets rffmpeg keeps open between commands. Recreated on every start
+# so nothing left behind in it is trusted.
+rm -rf /run/rffmpeg
+install -d -o transcodessh -g users -m 0755 /run/rffmpeg
+
 # Copy SSH keys from Docker secrets to a runtime-only path.
 if [ -f /run/secrets/rffmpeg_id_rsa ] && [ -f /run/secrets/rffmpeg_id_rsa_pub ]; then
   echo "INFO: Setting up SSH keys from secrets into runtime /run/rffmpeg/.ssh"
-  mkdir -p /run/rffmpeg/.ssh
-  cp /run/secrets/rffmpeg_id_rsa /run/rffmpeg/.ssh/id_rsa
-  cp /run/secrets/rffmpeg_id_rsa_pub /run/rffmpeg/.ssh/id_rsa.pub
-  # keep a copy of the public key (not sensitive) for convenience
-  cp /run/secrets/rffmpeg_id_rsa_pub /run/rffmpeg/.ssh/authorized_keys
-
-  # Set ownership and permissions required by sshd.
-  chown -R transcodessh:users /run/rffmpeg/.ssh
-  chmod 700 /run/rffmpeg/.ssh
-  chmod 600 /run/rffmpeg/.ssh/id_rsa
-  chmod 644 /run/rffmpeg/.ssh/id_rsa.pub /run/rffmpeg/.ssh/authorized_keys
+  # Ownership and modes required by ssh for the client key.
+  install -d -o transcodessh -g users -m 0700 /run/rffmpeg/.ssh
+  install -o transcodessh -g users -m 0600 /run/secrets/rffmpeg_id_rsa /run/rffmpeg/.ssh/id_rsa
+  install -o transcodessh -g users -m 0644 /run/secrets/rffmpeg_id_rsa_pub /run/rffmpeg/.ssh/id_rsa.pub
 fi
 
-# Ensure the /rffmpeg directory exists
+# The rffmpeg state directory (database and rffmpeg.yml). The directory itself
+# is prepared here; its contents are only touched as the unprivileged user.
 mkdir -p /rffmpeg
-# Copy rffmpeg.yml from the temporary location to the volume if it doesn't exist
-if [ ! -f /rffmpeg/rffmpeg.yml ]; then
-    cp /tmp/rffmpeg/rffmpeg.yml /rffmpeg/rffmpeg.yml
+chown transcodessh:users /rffmpeg
+chmod 2775 /rffmpeg
+# A database left by an older release on a persistent mount is owned by root.
+# chown -h on a regular file only: a symlink planted there is never followed.
+if [ -f /rffmpeg/rffmpeg.db ] && [ ! -L /rffmpeg/rffmpeg.db ]; then
+    chown -h transcodessh:users /rffmpeg/rffmpeg.db
 fi
-# Ensure the /etc/rffmpeg directory exists
+
+# Ensure the /etc/rffmpeg directory exists and link the config volume location
+# to the runtime location for rffmpeg.
 mkdir -p /etc/rffmpeg
-# Link config volume location to runtime location for rffmpeg
-ln -s /rffmpeg/rffmpeg.yml /etc/rffmpeg/rffmpeg.yml
+ln -sfn /rffmpeg/rffmpeg.yml /etc/rffmpeg/rffmpeg.yml
+
+# From here on nothing runs as root against /config, /cache, /transcodes,
+# /livetv or /rffmpeg contents.
+
+# rffmpeg writes its log under /config/log, and Jellyfin's scratch space is
+# /cache/temp. Both are group-writable with the setgid bit so new files stay in
+# group users. Best effort: a read-only or squashed volume is reported by the
+# preflight below rather than stopping the container.
+"${DROP_PRIVS[@]}" mkdir -p /config/log || log_warning "unable to create /config/log as transcodessh; check that /config is writable by uid 7001 or gid 100"
+"${DROP_PRIVS[@]}" chmod 2775 /config/log 2>/dev/null || true
+"${DROP_PRIVS[@]}" mkdir -p /cache/temp || log_warning "unable to create /cache/temp as transcodessh; check that /cache is writable by uid 7001 or gid 100"
+"${DROP_PRIVS[@]}" chmod 2775 /cache/temp 2>/dev/null || log_warning "unable to chmod /cache/temp; it may not be group-writable for workers"
+
+# Copy rffmpeg.yml from the temporary location to the volume if it doesn't exist
+if ! "${DROP_PRIVS[@]}" test -f /rffmpeg/rffmpeg.yml; then
+    "${DROP_PRIVS[@]}" cp /tmp/rffmpeg/rffmpeg.yml /rffmpeg/rffmpeg.yml \
+        || log_warning "unable to write /rffmpeg/rffmpeg.yml as transcodessh; check that /rffmpeg is writable by uid 7001 or gid 100"
+fi
+# An rffmpeg.yml written by an older release still carries the defaults this
+# image used to set (owner root, ssh control sockets in /run, which the
+# unprivileged user cannot write). Move only those exact lines; anything the
+# user changed by hand is left alone. sed -i writes a temporary file next to
+# the target, which is why it runs unprivileged too.
+"${DROP_PRIVS[@]}" sed -i \
+    -e 's;^\(\s*\)persist: "/run"\s*$;\1persist: "/run/rffmpeg";' \
+    -e 's;^\(\s*\)owner: root\s*$;\1owner: transcodessh;' \
+    /rffmpeg/rffmpeg.yml \
+    || log_warning "unable to update /rffmpeg/rffmpeg.yml"
 
 # Initialize the rffmpeg database on first run, or clear it on subsequent runs.
-if [ ! -f /rffmpeg/rffmpeg.db ]; then
-    /usr/local/bin/rffmpeg init -y
-else
-    /usr/local/bin/rffmpeg clear
+# "init --no-root" skips rffmpeg's root check and its chown/chmod of the state
+# directory (the entrypoint already handed /rffmpeg to transcodessh), so it
+# runs unprivileged and only needs /rffmpeg to be writable. It does not set up
+# logging, so it does not depend on /config/log either.
+if ! "${DROP_PRIVS[@]}" test -f /rffmpeg/rffmpeg.db; then
+    "${DROP_PRIVS[@]}" env HOME=/home/transcodessh /usr/local/bin/rffmpeg init -y --no-root
 fi
+
+# The ssh control sockets live in the "persist" directory. If rffmpeg.yml points
+# it somewhere transcodessh cannot write, every remote transcode fails over to
+# a local one. Read the effective value (upstream default /run/shm) and check it.
+persist_dir=$("${DROP_PRIVS[@]}" python3 -c '
+import sys, yaml
+try:
+    with open("/rffmpeg/rffmpeg.yml") as f:
+        cfg = yaml.safe_load(f) or {}
+    d = ((cfg.get("rffmpeg") or {}).get("directories") or {}).get("persist")
+except Exception:
+    d = None
+print(d or "/run/shm")
+' 2>/dev/null) || persist_dir=''
+if [ -n "$persist_dir" ] && ! "${DROP_PRIVS[@]}" test -w "$persist_dir"; then
+    log_warning "rffmpeg persist directory $persist_dir is not writable by transcodessh; remote transcodes will fall back to local. Set directories.persist to /run/rffmpeg in /rffmpeg/rffmpeg.yml"
+fi
+
+# "clear" and every later rffmpeg call run unprivileged.
+"${DROP_PRIVS[@]}" env HOME=/home/transcodessh /usr/local/bin/rffmpeg clear
 
 # Start the continuous worker discovery daemon. Started here (not cron) so
 # workers are registered within seconds of container start: the rffmpeg DB
 # is ephemeral, and without this every server restart would begin with an
 # empty host list and transcode locally until discovery caught up.
-/rffmpeg-discovery.sh &
+"${DROP_PRIVS[@]}" env HOME=/home/transcodessh /rffmpeg-discovery.sh &
 echo "INFO: Worker discovery daemon started (PID $!)"
 #------
 
 # Create default Live TV configuration if it doesn't exist.
 # This is done in the entrypoint so it can write to the /config volume after it's mounted.
 # It checks for the file's existence to avoid overwriting user changes on subsequent runs.
+# Written as transcodessh: root never creates or chowns anything under /config.
 CONFIG_DIR="/config/config"
 LIVETV_CONFIG_FILE="$CONFIG_DIR/livetv.xml"
-if [ ! -f "$LIVETV_CONFIG_FILE" ]; then
+if ! "${DROP_PRIVS[@]}" test -f "$LIVETV_CONFIG_FILE"; then
     echo "INFO: Live TV config not found. Creating default at $LIVETV_CONFIG_FILE"
-    mkdir -p "$CONFIG_DIR"
-    cat > "$LIVETV_CONFIG_FILE" << EOF
+    "${DROP_PRIVS[@]}" mkdir -p "$CONFIG_DIR"
+    "${DROP_PRIVS[@]}" tee "$LIVETV_CONFIG_FILE" >/dev/null << EOF || log_warning "unable to write $LIVETV_CONFIG_FILE; check that /config is writable by uid 7001 or gid 100"
 <LiveTvOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <RecordingPath>/livetv</RecordingPath>
   <EnableRecordingSubfolders>false</EnableRecordingSubfolders>
@@ -548,10 +646,10 @@ fi
 
 # Create default Encoding configuration if it doesn't exist.
 ENCODING_CONFIG_FILE="$CONFIG_DIR/encoding.xml"
-if [ ! -f "$ENCODING_CONFIG_FILE" ]; then
+if ! "${DROP_PRIVS[@]}" test -f "$ENCODING_CONFIG_FILE"; then
     echo "INFO: Encoding config not found. Creating default at $ENCODING_CONFIG_FILE"
-    mkdir -p "$CONFIG_DIR"
-    cat > "$ENCODING_CONFIG_FILE" << EOF
+    "${DROP_PRIVS[@]}" mkdir -p "$CONFIG_DIR"
+    "${DROP_PRIVS[@]}" tee "$ENCODING_CONFIG_FILE" >/dev/null << EOF || log_warning "unable to write $ENCODING_CONFIG_FILE; check that /config is writable by uid 7001 or gid 100"
 <?xml version="1.0" encoding="utf-8"?>
 <EncodingOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <TranscodingTempPath>/transcodes</TranscodingTempPath>
@@ -572,10 +670,23 @@ else
     echo "INFO: Existing Encoding config found. Skipping creation."
 fi
 
+# Preflight: everything Jellyfin and rffmpeg write to must be writable by
+# transcodessh. A volume written by an older (root) release is the usual cause.
+# rffmpeg opens its dated log file eagerly, so a root-owned one from today
+# makes every transcode fail until midnight. Warn only; the owner may know best.
+preflight_paths=(/config /config/log /cache /cache/temp /transcodes /livetv)
+todays_rffmpeg_log="/config/log/$(date +%Y%m%d)_rffmpeg.log"
+for p in "${preflight_paths[@]}" "$todays_rffmpeg_log"; do
+    if [ -e "$p" ] && ! "${DROP_PRIVS[@]}" test -w "$p"; then
+        log_warning "$p is not writable by transcodessh (uid 7001, gid 100). Fix it with: chown -R 7001:100 $p (see the README section on running as transcodessh)"
+    fi
+done
+
 # Set a umask to ensure all files created by Jellyfin and its children (like ffmpeg) are group-writable.
 umask 002
 
 # Start Jellyfin
-/jellyfin/jellyfin --datadir /config --cachedir /cache --ffmpeg /usr/local/bin/ffmpeg &
+"${DROP_PRIVS[@]}" env HOME=/home/transcodessh \
+    /jellyfin/jellyfin --datadir /config --cachedir /cache --ffmpeg /usr/local/bin/ffmpeg &
 # Wait for the Jellyfin process to terminate.
 wait $!

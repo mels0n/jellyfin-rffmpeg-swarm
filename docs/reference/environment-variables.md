@@ -12,12 +12,13 @@ Nothing here needs to be set for a normal deployment; the defaults are the suppo
 | `NFS_EXPORT_0`, `NFS_EXPORT_1`, ... | none | One `/etc/exports` line each. The stack file sets `/transcodes` (`fsid=1`) and `/cache` (`fsid=2`). Each export needs a **unique `fsid=`** or NFSv4 refuses to start. |
 | `NFS_LOG_LEVEL` | `INFO` | `DEBUG` for verbose NFS logging. |
 | `NFS_SERVER_THREAD_COUNT` | one per CPU | `rpc.nfsd` thread count. Must be a positive integer; the entrypoint refuses to start otherwise. |
-| `NFS_DISABLE_VERSION_3` | unset | Any non-empty value drops NFSv3 from nfsd, mountd and statd, leaving v4 only. The workers mount with v4, so this is safe to set. |
+| `NFS_VERSION` | `4.2` | `3` or `4.2` (default). `3` turns NFSv4 off entirely, so workers mount over NFSv3. `4` and `4.1` log a warning and serve 4.2, because the kernel server cannot cap a minor version. Any other value stops the entrypoint. |
+| `NFS_DISABLE_VERSION_3` | unset | Any non-empty value drops NFSv3 from nfsd, mountd and statd, leaving v4 only. Check which version your workers negotiate (`vers=` in `mount` inside a worker) before setting it. Cannot be combined with `NFS_VERSION=3`. |
 | `NFS_ENABLE_KERBEROS` | unset | Only consulted at shutdown, where it terminates `rpc.svcgssd`. Nothing starts that daemon, so setting this has no effect. |
 
-`NFS_VERSION`, `NFS_PORT`, `NFS_PORT_MOUNTD`, `NFS_PORT_STATD_IN`, `NFS_PORT_STATD_OUT`,
+`NFS_PORT`, `NFS_PORT_MOUNTD`, `NFS_PORT_STATD_IN`, `NFS_PORT_STATD_OUT`,
 `NFS_ENABLE_NFSDCLD` and `NFS_NFSDCLD_STORAGE_DIR` are declared as names in `entrypoint.sh`
-but never read. The built-in values always apply: NFS 4.2 on port 2049, mountd 32767,
+but never read. The built-in values always apply: port 2049, mountd 32767,
 statd 32765 in / 32766 out, no nfsdcld.
 
 ### Worker discovery
